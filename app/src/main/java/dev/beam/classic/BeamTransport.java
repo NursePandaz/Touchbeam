@@ -30,6 +30,10 @@ public final class BeamTransport implements AutoCloseable {
     private volatile OutputStream linkOutput;
     private volatile TapChannel channel;
     private final ExecutorService acceptors = Executors.newFixedThreadPool(3);
+    private static final int MAX_HANDSHAKES = 2;
+    private static final int HANDSHAKE_SECONDS = 25;
+    private final ExecutorService verifiers = Executors.newFixedThreadPool(MAX_HANDSHAKES);
+    private final Set<BluetoothSocket> candidates = new HashSet<>();
     private volatile boolean closed;
     private volatile InputStream fileInput;
     private volatile FileProtocol.Sink fileOutput;
@@ -92,22 +96,24 @@ public final class BeamTransport implements AutoCloseable {
                 synchronized (this) { if (closed) { listening.close(); return; } server = listening; }
                 BluetoothServerSocket tapped = adapter.listenUsingRfcommWithServiceRecord("Touchbeam tap", NfcSession.serviceUuid(token));
                 synchronized (this) { if (closed) { tapped.close(); return; } tapServer = tapped; }
-                BlockingQueue<Accepted> incomingSockets = new LinkedBlockingQueue<>();
-                acceptors.execute(() -> acceptInto(listening, incomingSockets, false));
-                acceptors.execute(() -> acceptInto(tapped, incomingSockets, false));
-                if (pairless != null) acceptors.execute(() -> acceptInto(pairless, incomingSockets, true));
+                BlockingQueue<Boolean> winner = new ArrayBlockingQueue<>(1);
+                acceptors.execute(() -> acceptClassic(listening, winner));
+                acceptors.execute(() -> acceptClassic(tapped, winner));
+                if (pairless != null) acceptors.execute(() -> acceptPairless(pairless, offer, winner));
                 deadline(300, "Receiver timed out. Tap Receive to try again.");
                 listener.onListening();
-                Accepted accepted;
-                try { accepted = incomingSockets.take(); }
+                boolean tapAuthorized;
+                try { tapAuthorized = winner.take(); }
                 catch (InterruptedException ex) { Thread.currentThread().interrupt(); return; }
                 listening.close(); tapped.close(); if (pairless != null) pairless.close();
                 server = null; tapServer = null; leServer = null;
                 acceptors.shutdownNow();
+                for (BluetoothSocket pending : takeCandidates()) closeQuietly(pending);
+                if (closed || !gate.active()) return;
                 listener.onConnecting();
                 deadline(25, "The tapping phone did not finish connecting. Try another tap.");
-                initialize(accepted.pairless ? offer : null, false);
-                if (accepted.pairless && !closed && gate.active()) listener.onTapAuthorized();
+                if (tapAuthorized) listener.onTapAuthorized();
+                else initialize(null, false);
                 Wire.write(linkOutput, Wire.HELLO + token);
                 String name = socket.getRemoteDevice().getName(); listener.onReady(name == null || name.isEmpty() ? "Tapped phone" : name);
                 deadline(90, "No message arrived. Start another beam.");
@@ -156,18 +162,71 @@ public final class BeamTransport implements AutoCloseable {
         });
     }
 
-    private static final class Accepted {
-        final boolean pairless;
-        Accepted(boolean pairless) { this.pairless = pairless; }
-    }
-    private void acceptInto(BluetoothServerSocket listening, BlockingQueue<Accepted> incoming, boolean pairless) {
+    private void acceptClassic(BluetoothServerSocket listening, BlockingQueue<Boolean> incoming) {
         try {
-            BluetoothSocket accepted = listening.accept();
-            synchronized (this) {
-                if (closed || socket != null) { accepted.close(); return; }
-                socket = accepted; incoming.offer(new Accepted(pairless));
+            BluetoothSocket peer = listening.accept();
+            if (!selectPeer(peer, null, incoming)) closeQuietly(peer);
+        } catch (IOException | RuntimeException ignored) { /* Other listeners remain active. */ }
+    }
+
+    private void acceptPairless(BluetoothServerSocket listening, TapOffer offer, BlockingQueue<Boolean> incoming) {
+        try {
+            while (!closed && socket == null) {
+                BluetoothSocket peer = listening.accept();
+                if (!startHandshake(peer, offer, incoming)) closeQuietly(peer);
             }
-        } catch (IOException | RuntimeException ignored) { /* The other listener or receiver deadline remains active. */ }
+        } catch (IOException | RuntimeException ignored) { /* Listener closed or permission revoked. */ }
+    }
+
+    private synchronized boolean startHandshake(BluetoothSocket peer, TapOffer offer, BlockingQueue<Boolean> incoming) {
+        if (closed || socket != null || candidates.size() >= MAX_HANDSHAKES) return false;
+        candidates.add(peer);
+        long expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(HANDSHAKE_SECONDS);
+        ScheduledFuture<?> timer = clock.schedule(() -> expireCandidate(peer), HANDSHAKE_SECONDS, TimeUnit.SECONDS);
+        verifiers.execute(() -> {
+            TapChannel secure = null;
+            boolean selected = false;
+            try {
+                secure = TapChannel.open(peer.getInputStream(), peer.getOutputStream(), offer, false);
+                synchronized (this) {
+                    if (candidates.remove(peer) && System.nanoTime() - expires < 0)
+                        selected = selectPeer(peer, secure, incoming);
+                }
+            } catch (IOException | RuntimeException ignored) { /* Reject only this candidate. */ }
+            finally {
+                timer.cancel(false);
+                synchronized (this) { candidates.remove(peer); }
+                if (!selected) { closeQuietly(peer); closeQuietly(secure); }
+            }
+        });
+        return true;
+    }
+
+    private void expireCandidate(BluetoothSocket peer) {
+        synchronized (this) { if (!candidates.contains(peer)) return; }
+        closeQuietly(peer);
+    }
+
+    private synchronized List<BluetoothSocket> takeCandidates() {
+        List<BluetoothSocket> pending = new ArrayList<>(candidates);
+        candidates.clear();
+        return pending;
+    }
+
+    private synchronized boolean selectPeer(BluetoothSocket peer, TapChannel secure, BlockingQueue<Boolean> incoming) {
+        if (closed || socket != null || !gate.active()) return false;
+        socket = peer;
+        if (secure != null) {
+            channel = secure;
+            linkInput = secure.input;
+            linkOutput = new BufferedOutputStream(secure.output, TapChannel.BLOCK);
+        }
+        incoming.add(secure != null);
+        return true;
+    }
+
+    private static void closeQuietly(Closeable resource) {
+        if (resource != null) try { resource.close(); } catch (IOException | RuntimeException ignored) {}
     }
 
     public void connect(BluetoothDevice device, String nfcToken) { connect(device, nfcToken, false); }
@@ -298,15 +357,16 @@ public final class BeamTransport implements AutoCloseable {
     }
     @Override public void close() { gate.cancel(); disconnect(false); }
     private void disconnect(boolean background) {
-        final Closeable[] resources;
+        final List<Closeable> resources;
         synchronized (this) {
             if (closed) return;
             closed = true; cancelDeadline();
-            resources = new Closeable[]{server, tapServer, leServer, socket, channel, fileInput, fileOutput, batchOutput};
+            resources = new ArrayList<>(Arrays.asList(server, tapServer, leServer, socket, channel, fileInput, fileOutput, batchOutput));
+            resources.addAll(takeCandidates());
             server = null; tapServer = null; leServer = null; socket = null; channel = null; linkInput = null; linkOutput = null; fileInput = null; fileOutput = null; batchOutput = null;
         }
-        clock.shutdownNow(); worker.shutdownNow(); acceptors.shutdownNow();
-        Runnable cleanup = () -> { for (Closeable resource : resources) if (resource != null) try { resource.close(); } catch (IOException | RuntimeException ignored) {} };
+        clock.shutdownNow(); worker.shutdownNow(); acceptors.shutdownNow(); verifiers.shutdownNow();
+        Runnable cleanup = () -> { for (Closeable resource : resources) closeQuietly(resource); };
         if (background) { Thread thread = new Thread(cleanup, "Beam cleanup"); thread.setDaemon(true); thread.start(); }
         else cleanup.run();
     }
