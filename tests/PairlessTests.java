@@ -63,6 +63,20 @@ final class PairlessTests {
         le.pending.add(p.receiverSocket); p.sender.connectPairless(p.senderSocket, offer);
         waitFor(p.tx.ready, "unbonded tap handshake ready"); return le;
     }
+    // A host-only socket whose pending read can be observed and cancelled deterministically.
+    static final class PendingInput extends InputStream {
+        final CountDownLatch reading = new CountDownLatch(1), closed = new CountDownLatch(1);
+        BluetoothSocket socket() {
+            return new BluetoothSocket(this, new ByteArrayOutputStream(), new BluetoothDevice("Pending"));
+        }
+        @Override public int read() throws IOException {
+            reading.countDown();
+            try { closed.await(10, TimeUnit.SECONDS); }
+            catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            throw new IOException("Closed");
+        }
+        @Override public void close() { closed.countDown(); }
+    }
     static void run(String token) throws Exception {
         TapOffer offer = TapOffer.create(token, 129);
         check(offer.encode().equals(TapOffer.parse(offer.encode()).encode()), "NFC handover roundtrips canonically");
@@ -149,6 +163,34 @@ final class PairlessTests {
             p.sender.connectPairless(p.senderSocket, new TapOffer(token, offer.psm, key));
             waitFor(p.tx.error, "forged tap fails before automatic receipt");
             check(!p.rx.tapAuthorized && !p.rx.committed && p.rx.fileBytes == null, "wrong NFC key never grants automatic file authorization");
+            try (Pair next = new Pair()) {
+                le.pending.add(next.receiverSocket); next.sender.connectPairless(next.senderSocket, offer);
+                waitFor(next.tx.ready, "valid tap uses the same listener after an earlier rejection");
+                next.sender.send("Still ready"); waitFor(p.rx.success, "same receiver completes the next transfer");
+                check("Still ready".equals(p.rx.text) && p.rx.problem == null, "rejection did not terminate the receiver");
+            }
+        }
+        try (Pair p = new Pair()) {
+            BluetoothServerSocket le = new BluetoothServerSocket();
+            p.receiver.receive(p.adapter, token, le, offer); waitFor(p.rx.listening, "candidate listener ready");
+            PendingInput pending = new PendingInput(); le.pending.add(pending.socket());
+            waitFor(pending.reading, "first handshake is in progress");
+            le.pending.add(p.receiverSocket); p.sender.connectPairless(p.senderSocket, offer);
+            waitFor(p.tx.ready, "second candidate can authenticate independently");
+            waitFor(pending.closed, "selecting a verified peer releases the pending candidate");
+            p.sender.send("Verified"); waitFor(p.rx.success, "selected peer completes the beam");
+        }
+        try (Pair p = new Pair()) {
+            BluetoothServerSocket le = new BluetoothServerSocket();
+            p.receiver.receive(p.adapter, token, le, offer); waitFor(p.rx.listening, "bounded listener ready");
+            PendingInput firstPending = new PendingInput(), secondPending = new PendingInput(), extra = new PendingInput();
+            le.pending.add(firstPending.socket()); le.pending.add(secondPending.socket());
+            waitFor(firstPending.reading, "first slot assigned"); waitFor(secondPending.reading, "second slot assigned");
+            le.pending.add(extra.socket()); waitFor(extra.closed, "excess pending socket closed");
+            check(extra.reading.getCount() == 1, "excess socket never starts a handshake");
+            p.receiver.close();
+            waitFor(firstPending.closed, "stop closes the first pending handshake");
+            waitFor(secondPending.closed, "stop closes the second pending handshake");
         }
         try (Pair p = new Pair()) {
             BluetoothServerSocket le = pairless(p, offer); p.sender.send("No Bluetooth bond");
